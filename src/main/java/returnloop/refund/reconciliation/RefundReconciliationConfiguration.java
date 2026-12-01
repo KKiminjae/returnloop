@@ -17,14 +17,14 @@ class RefundReconciliationConfiguration {
 
 	@Bean
 	ThreadPoolTaskScheduler taskScheduler() {
-		var scheduler = new ThreadPoolTaskScheduler();
+		ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
 		scheduler.setThreadNamePrefix("refund-worker-");
 		return scheduler;
 	}
 
 	@Bean
 	ThreadPoolTaskScheduler refundReconciliationTaskScheduler() {
-		var scheduler = new ThreadPoolTaskScheduler();
+		ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
 		scheduler.setThreadNamePrefix("refund-reconciliation-");
 		return scheduler;
 	}

@@ -6,6 +6,7 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -78,11 +79,11 @@ class RefundConcurrencyTests {
 	@Test
 	void 동일_결제에_백_건을_요청하면_하나의_환불을_반환한다() throws Exception {
 		Long paymentId = 결제를_준비한다();
-		var start = new CountDownLatch(1);
-		var ready = new CountDownLatch(10);
+		CountDownLatch start = new CountDownLatch(1);
+		CountDownLatch ready = new CountDownLatch(10);
 		List<RefundResult> results = new ArrayList<>();
-		try (var executor = Executors.newFixedThreadPool(10)) {
-			var futures = new ArrayList<Future<RefundResult>>();
+		try (ExecutorService executor = Executors.newFixedThreadPool(10)) {
+			List<Future<RefundResult>> futures = new ArrayList<>();
 			for (int i = 0; i < 100; i++) {
 				futures.add(executor.submit(() -> {
 					ready.countDown();
@@ -96,7 +97,7 @@ class RefundConcurrencyTests {
 				start.countDown();
 			}
 			try {
-				for (var future : futures) {
+				for (Future<RefundResult> future : futures) {
 					results.add(future.get(30, TimeUnit.SECONDS));
 				}
 			} finally {
@@ -110,14 +111,14 @@ class RefundConcurrencyTests {
 	@Test
 	void 두_생성_트랜잭션이_경쟁하면_충돌_롤백_후_새_트랜잭션에서_조회한다() throws Exception {
 		Long paymentId = 결제를_준비한다();
-		var barrier = new CyclicBarrier(2);
-		var initialReads = new AtomicInteger();
-		var rollbacks = new AtomicInteger();
-		var commits = new AtomicInteger();
-		var recoveries = new AtomicInteger();
-		var resources = new ConcurrentLinkedQueue<Object>();
-		var conflicts = new ConcurrentLinkedQueue<ConstraintViolationException>();
-		var originalResource = new ThreadLocal<Object>();
+		CyclicBarrier barrier = new CyclicBarrier(2);
+		AtomicInteger initialReads = new AtomicInteger();
+		AtomicInteger rollbacks = new AtomicInteger();
+		AtomicInteger commits = new AtomicInteger();
+		AtomicInteger recoveries = new AtomicInteger();
+		ConcurrentLinkedQueue<Object> resources = new ConcurrentLinkedQueue<>();
+		ConcurrentLinkedQueue<ConstraintViolationException> conflicts = new ConcurrentLinkedQueue<>();
+		ThreadLocal<Object> originalResource = new ThreadLocal<>();
 
 		doAnswer(invocation -> {
 			Object resource = TransactionSynchronizationManager.getResource(entityManagerFactory);
@@ -162,9 +163,9 @@ class RefundConcurrencyTests {
 		}).when(refunds).saveAndFlush(any(Refund.class));
 
 		List<RefundResult> results;
-		try (var executor = Executors.newFixedThreadPool(2)) {
-			var first = executor.submit(() -> service.createRefund(paymentId));
-			var second = executor.submit(() -> service.createRefund(paymentId));
+		try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+			Future<RefundResult> first = executor.submit(() -> service.createRefund(paymentId));
+			Future<RefundResult> second = executor.submit(() -> service.createRefund(paymentId));
 			try {
 				results = List.of(first.get(40, TimeUnit.SECONDS), second.get(40, TimeUnit.SECONDS));
 			} finally {
@@ -177,7 +178,7 @@ class RefundConcurrencyTests {
 		assertEquals(1, rollbacks.get());
 		assertEquals(1, recoveries.get());
 		assertEquals(1, conflicts.size());
-		var conflict = conflicts.element();
+		ConstraintViolationException conflict = conflicts.element();
 		assertEquals(1062, conflict.getErrorCode());
 		String name = conflict.getConstraintName();
 		assertNotNull(name);

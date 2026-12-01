@@ -43,13 +43,13 @@ class RefundWorkerRestartIntegrationTests {
 			long refundId;
 			long jobId;
 			String key;
-			try (var app = 앱을_시작한다()) {
+			try (ConfigurableApplicationContext app = 앱을_시작한다()) {
 				paymentId = app.getBean(PaymentRepository.class).saveAndFlush(new Payment(15000L)).getId();
 				refundId = app.getBean(RefundService.class).createRefund(paymentId).id();
 				JdbcTemplate jdbc = app.getBean(JdbcTemplate.class);
 				jobId = jdbc.queryForObject("SELECT id FROM refund_job WHERE refund_id = ?", Long.class, refundId);
 				key = jdbc.queryForObject("SELECT idempotency_key FROM refund WHERE id = ?", String.class, refundId);
-				var worker = 작업자를_만든다(app, new RefundGateway() {
+				RefundWorker worker = 작업자를_만든다(app, new RefundGateway() {
 					@Override
 					public Result refund(long paymentId, long amount, String idempotencyKey) {
 						assertEquals("PROCESSING", jdbc.queryForObject(
@@ -67,9 +67,9 @@ class RefundWorkerRestartIntegrationTests {
 				assertTrue(pg.환불이_기록되었다(key));
 			}
 
-			try (var app = 앱을_시작한다()) {
+			try (ConfigurableApplicationContext app = 앱을_시작한다()) {
 				JdbcTemplate jdbc = app.getBean(JdbcTemplate.class);
-				var jobs = app.getBean(RefundJobRepository.class);
+				RefundJobRepository jobs = app.getBean(RefundJobRepository.class);
 				assertEquals("PENDING", jdbc.queryForObject("SELECT status FROM refund WHERE id = ?", String.class, refundId));
 				assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM refund_attempt WHERE refund_id = ?", Integer.class, refundId));
 				assertTrue(jobs.findReadyJobIds(EXPIRY.minusSeconds(1)).isEmpty());

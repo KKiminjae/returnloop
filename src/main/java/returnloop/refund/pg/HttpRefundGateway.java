@@ -67,7 +67,7 @@ public class HttpRefundGateway implements RefundGateway, RefundLedger {
 	private <T> T query(String idempotencyKey, MediaType mediaType,
 			Function<RestClient.ResponseSpec, T> readBody, T notFound, T unavailable) {
 		try {
-			var response = client.get()
+			RestClient.ResponseSpec response = client.get()
 					.uri("/refunds/{idempotencyKey}", idempotencyKey)
 					.accept(mediaType)
 					.retrieve();

@@ -9,13 +9,9 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import returnloop.payment.domain.PaymentStatus;
-import returnloop.refund.domain.Refund;
-import returnloop.refund.domain.RefundAttempt;
+import returnloop.refund.domain.*;
 import returnloop.refund.domain.RefundAttempt.Outcome;
-import returnloop.refund.domain.RefundAttemptRepository;
 import returnloop.refund.domain.RefundAttempt.Operation;
-import returnloop.refund.domain.RefundJobRepository;
-import returnloop.refund.domain.RefundStatus;
 import returnloop.refund.pg.RefundLedger.LedgerResult;
 import returnloop.refund.pg.RefundGateway.QueryResult;
 
@@ -35,12 +31,13 @@ public class RefundReconciliationTransactionService {
 
 	@Transactional
 	public void apply(long jobId, LedgerResult record, Instant observedAt) {
-		var job = jobs.findByIdForUpdate(jobId).orElseThrow();
+		RefundJob job = jobs.findByIdForUpdate(jobId).orElseThrow();
 		if (!job.isCompleted() && !job.needsReview()) {
 			return;
 		}
-		var refund = job.getRefund();
-		var status = refund.getStatus();
+		Refund refund = job.getRefund();
+		RefundStatus status = refund.getStatus();
+
 		if (record.status() == QueryResult.NOT_FOUND) {
 			if (status == RefundStatus.SUCCEEDED) {
 				recordIssue(refund, record, "MISSING_PG_RECORD", observedAt);
@@ -88,7 +85,7 @@ public class RefundReconciliationTransactionService {
 	}
 
 	private void recordIssue(Refund refund, LedgerResult record, String type, Instant observedAt) {
-		var observed = LocalDateTime.ofInstant(observedAt, ZoneOffset.UTC);
+		LocalDateTime observed = LocalDateTime.ofInstant(observedAt, ZoneOffset.UTC);
 		jdbc.update("""
 				INSERT INTO refund_reconciliation_issue
 				    (refund_id, mismatch_type, internal_status, internal_payment_status, pg_status, internal_payment_id,

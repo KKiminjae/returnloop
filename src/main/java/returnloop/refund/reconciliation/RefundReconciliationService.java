@@ -1,14 +1,17 @@
 package returnloop.refund.reconciliation;
 
 import java.time.Clock;
+import java.util.List;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import returnloop.refund.domain.RefundJobRepository;
+import returnloop.refund.domain.RefundJobRepository.ReconciliationCandidate;
 import returnloop.refund.pg.RefundLedger;
 import returnloop.refund.pg.RefundGateway.QueryResult;
+import returnloop.refund.pg.RefundLedger.LedgerResult;
 
 public class RefundReconciliationService {
 
@@ -32,14 +35,14 @@ public class RefundReconciliationService {
 		long maxJobId = jobs.findMaxJobId();
 		long afterId = 0;
 		while (afterId < maxJobId) {
-			var candidates = jobs.findReconciliationCandidates(afterId, maxJobId);
+			List<ReconciliationCandidate> candidates = jobs.findReconciliationCandidates(afterId, maxJobId);
 			if (candidates.isEmpty()) {
 				return;
 			}
-			for (var candidate : candidates) {
+			for (ReconciliationCandidate candidate : candidates) {
 				long jobId = candidate.getJobId();
 				try {
-					var record = ledger.queryLedger(candidate.getIdempotencyKey());
+					LedgerResult record = ledger.queryLedger(candidate.getIdempotencyKey());
 					if (record.status() == QueryResult.UNAVAILABLE) {
 						logger.warn("PG ledger unavailable for refund job {}", jobId);
 					} else {

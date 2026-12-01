@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import returnloop.refund.pg.RefundLedger.LedgerResult;
 import tools.jackson.databind.json.JsonMapper;
 
 final class MockPgServer implements AutoCloseable {
@@ -22,7 +23,7 @@ final class MockPgServer implements AutoCloseable {
 	private final HttpServer server;
 	private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
 	private final JsonMapper json = JsonMapper.shared();
-	private final Map<String, RefundLedger.LedgerResult> refunds = new ConcurrentHashMap<>();
+	private final Map<String, LedgerResult> refunds = new ConcurrentHashMap<>();
 	private final AtomicInteger executions = new AtomicInteger();
 	private final AtomicInteger refundRequests = new AtomicInteger();
 	private final AtomicInteger queries = new AtomicInteger();
@@ -59,7 +60,7 @@ final class MockPgServer implements AutoCloseable {
 	}
 
 	void 환불_실패를_기록한다(long paymentId, long amount, String key) {
-		refunds.put(key, new RefundLedger.LedgerResult(RefundGateway.QueryResult.FAILED, paymentId, amount, key));
+		refunds.put(key, new LedgerResult(RefundGateway.QueryResult.FAILED, paymentId, amount, key));
 	}
 
 	int 환불_실행_횟수() {
@@ -87,7 +88,7 @@ final class MockPgServer implements AutoCloseable {
 				queries.incrementAndGet();
 				String key = path.substring("/refunds/".length());
 				lastQueryKey = key;
-				var record = refunds.get(key);
+				LedgerResult record = refunds.get(key);
 				if (record == null) {
 					exchange.sendResponseHeaders(404, -1);
 				} else if ("application/json".equals(exchange.getRequestHeaders().getFirst("Accept"))) {
@@ -109,10 +110,10 @@ final class MockPgServer implements AutoCloseable {
 			return;
 		}
 
-		var request = json.readValue(exchange.getRequestBody(), RefundRequest.class);
-		var record = new RefundLedger.LedgerResult(RefundGateway.QueryResult.SUCCEEDED,
+		RefundRequest request = json.readValue(exchange.getRequestBody(), RefundRequest.class);
+		LedgerResult record = new LedgerResult(RefundGateway.QueryResult.SUCCEEDED,
 				request.paymentId(), request.amount(), key);
-		var recordedRequest = refunds.computeIfAbsent(key, ignored -> {
+		LedgerResult recordedRequest = refunds.computeIfAbsent(key, ignored -> {
 			executions.incrementAndGet();
 			return record;
 		});

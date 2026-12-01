@@ -13,6 +13,7 @@ import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -21,6 +22,8 @@ import returnloop.ReturnloopApplication;
 import returnloop.payment.domain.Payment;
 import returnloop.payment.domain.PaymentRepository;
 import returnloop.refund.domain.RefundJobRepository;
+import returnloop.refund.dto.RefundResult;
+import returnloop.refund.pg.RefundLedger.LedgerResult;
 import returnloop.refund.reconciliation.RefundReconciliationService;
 import returnloop.refund.reconciliation.RefundReconciliationTransactionService;
 import returnloop.refund.service.RefundService;
@@ -65,46 +68,55 @@ class RefundReconciliationIntegrationTests {
 
 	@Test
 	void 한_번의_대사에서_45건을_조회하고_마지막_페이지의_환불까지_복구한다() throws Exception {
-		try (var server = new MockPgServer()) {
-			var gateway = new HttpRefundGateway(server.주소(), Duration.ofSeconds(2));
+		try (MockPgServer server = new MockPgServer()) {
+			HttpRefundGateway gateway = new HttpRefundGateway(server.주소(), Duration.ofSeconds(2));
 			for (int index = 0; index < 45; index++) {
-				var target = 환불을_준비한다("UNKNOWN", "NEEDS_REVIEW", "PAID");
+				RefundTarget target = 환불을_준비한다("UNKNOWN", "NEEDS_REVIEW", "PAID");
 				gateway.refund(target.paymentId(), 15000, target.key());
 			}
-			환불을_준비한다("PENDING", "PENDING", "PAID");
+			RefundTarget pending = 환불을_준비한다("PENDING", "PENDING", "PAID");
 
 			대사를_실행한다(gateway, START);
 
 			assertEquals(45, server.조회_횟수());
 			assertEquals(45, server.환불_요청_횟수());
 			assertEquals(45, jdbc.queryForObject("""
-					SELECT COUNT(*) FROM refund r JOIN payment p ON p.id = r.payment_id
+					SELECT COUNT(DISTINCT r.id) FROM refund r JOIN payment p ON p.id = r.payment_id
 					JOIN refund_job j ON j.refund_id = r.id JOIN refund_attempt a ON a.refund_id = r.id
 					WHERE r.status = 'SUCCEEDED' AND p.status = 'REFUNDED' AND j.status = 'COMPLETED'
 					  AND j.query_count = 3 AND a.operation = 'RECONCILE' AND a.outcome = 'SUCCEEDED'
 					""", Integer.class));
+			assertEquals(45, jdbc.queryForObject("SELECT COUNT(*) FROM refund_attempt", Integer.class));
 
 			대사를_실행한다(gateway, START.plusSeconds(60));
 
+			assertEquals(90, server.조회_횟수());
 			assertEquals(45, server.환불_요청_횟수());
 			assertEquals(45, jdbc.queryForObject("SELECT COUNT(*) FROM refund_attempt", Integer.class));
+			assertEquals(1, jdbc.queryForObject("""
+					SELECT COUNT(*) FROM refund r JOIN payment p ON p.id = r.payment_id
+					JOIN refund_job j ON j.refund_id = r.id
+					WHERE r.id = ? AND r.status = 'PENDING' AND p.status = 'PAID' AND j.status = 'PENDING'
+					""", Integer.class, pending.refundId()));
+			assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM refund_reconciliation_issue", Integer.class));
 		}
 	}
 
 	@Test
 	void 일치하는_PG_최종_실패를_확정하고_재요청에는_기존_환불을_반환한다() throws Exception {
-		try (var server = new MockPgServer()) {
-			var gateway = new HttpRefundGateway(server.주소(), Duration.ofSeconds(2));
-			var target = 환불을_준비한다("UNKNOWN", "NEEDS_REVIEW", "PAID");
-			var mismatch = 환불을_준비한다("UNKNOWN", "NEEDS_REVIEW", "PAID");
+		try (MockPgServer server = new MockPgServer()) {
+			HttpRefundGateway gateway = new HttpRefundGateway(server.주소(), Duration.ofSeconds(2));
+			RefundTarget target = 환불을_준비한다("UNKNOWN", "NEEDS_REVIEW", "PAID");
+			RefundTarget mismatch = 환불을_준비한다("UNKNOWN", "NEEDS_REVIEW", "PAID");
 			server.환불_실패를_기록한다(target.paymentId(), 15000, target.key());
 			server.환불_실패를_기록한다(mismatch.paymentId(), 10000, mismatch.key());
 
 			대사를_실행한다(gateway, START);
 			대사를_실행한다(gateway, START.plusSeconds(60));
 
-			var repeated = refunds.createRefund(target.paymentId());
+			RefundResult repeated = refunds.createRefund(target.paymentId());
 			assertEquals(target.refundId(), repeated.id());
+			assertEquals(4, server.조회_횟수());
 			assertEquals(0, server.환불_요청_횟수());
 			assertEquals(1, jdbc.queryForObject("""
 					SELECT COUNT(*) FROM refund r JOIN payment p ON p.id = r.payment_id
@@ -112,67 +124,98 @@ class RefundReconciliationIntegrationTests {
 					WHERE r.id = ? AND r.status = 'FAILED' AND p.status = 'PAID' AND j.status = 'COMPLETED'
 					  AND j.query_count = 3 AND a.operation = 'RECONCILE' AND a.outcome = 'FAILED'
 					""", Integer.class, target.refundId()));
+			assertEquals(1, jdbc.queryForObject(
+					"SELECT COUNT(*) FROM refund_attempt WHERE refund_id = ?", Integer.class, target.refundId()));
 			assertEquals(1, jdbc.queryForObject("""
-					SELECT COUNT(*) FROM refund r JOIN refund_job j ON j.refund_id = r.id
+					SELECT COUNT(*) FROM refund r JOIN payment p ON p.id = r.payment_id
+					JOIN refund_job j ON j.refund_id = r.id
 					JOIN refund_reconciliation_issue i ON i.refund_id = r.id
-					WHERE r.id = ? AND r.status = 'UNKNOWN' AND j.status = 'NEEDS_REVIEW'
-					  AND i.mismatch_type = 'AMOUNT_MISMATCH'
+					WHERE r.id = ? AND r.status = 'UNKNOWN' AND p.status = 'PAID' AND j.status = 'NEEDS_REVIEW'
+					  AND j.query_count = 3 AND i.mismatch_type = 'AMOUNT_MISMATCH'
 					""", Integer.class, mismatch.refundId()));
+			assertEquals(0, jdbc.queryForObject(
+					"SELECT COUNT(*) FROM refund_attempt WHERE refund_id = ?", Integer.class, mismatch.refundId()));
+			assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM refund_reconciliation_issue", Integer.class));
 		}
 	}
 
 	@Test
 	void 확정_상태와_금액_충돌을_기록하고_반복_탐지는_같은_행을_갱신한다() throws Exception {
-		try (var server = new MockPgServer()) {
-			var gateway = new HttpRefundGateway(server.주소(), Duration.ofSeconds(2));
-			var target = 환불을_준비한다("FAILED", "COMPLETED", "PAID");
+		try (MockPgServer server = new MockPgServer()) {
+			HttpRefundGateway gateway = new HttpRefundGateway(server.주소(), Duration.ofSeconds(2));
+			RefundTarget target = 환불을_준비한다("FAILED", "COMPLETED", "PAID");
 			gateway.refund(target.paymentId(), 10000, target.key());
 
 			대사를_실행한다(gateway, START);
 			대사를_실행한다(gateway, START.plusSeconds(60));
 
+			assertEquals(2, server.조회_횟수());
 			assertEquals("FAILED", jdbc.queryForObject(
 					"SELECT status FROM refund WHERE id = ?", String.class, target.refundId()));
 			assertEquals("PAID", jdbc.queryForObject(
 					"SELECT status FROM payment WHERE id = ?", String.class, target.paymentId()));
+			assertEquals("COMPLETED", jdbc.queryForObject(
+					"SELECT status FROM refund_job WHERE refund_id = ?", String.class, target.refundId()));
+			assertEquals(3, jdbc.queryForObject(
+					"SELECT query_count FROM refund_job WHERE refund_id = ?", Integer.class, target.refundId()));
+			assertEquals(0, jdbc.queryForObject(
+					"SELECT COUNT(*) FROM refund_attempt WHERE refund_id = ?", Integer.class, target.refundId()));
+			assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM refund_reconciliation_issue", Integer.class));
 			assertEquals(2, jdbc.queryForObject("""
 					SELECT COUNT(*) FROM refund_reconciliation_issue WHERE refund_id = ?
 					  AND internal_amount = 15000 AND pg_amount = 10000
 					  AND mismatch_type IN ('AMOUNT_MISMATCH', 'STATUS_CONFLICT')
 					  AND TIMESTAMPDIFF(SECOND, first_detected_at, last_detected_at) = 60
 					""", Integer.class, target.refundId()));
+			assertEquals(2, jdbc.queryForObject(
+					"SELECT COUNT(*) FROM refund_reconciliation_issue",
+					Integer.class));
 			assertEquals(1, server.환불_요청_횟수());
 		}
 	}
 
 	@Test
 	void PG_거래가_없을_때_내부_성공_건만_조사_기록을_남긴다() throws Exception {
-		try (var server = new MockPgServer()) {
-			var gateway = new HttpRefundGateway(server.주소(), Duration.ofSeconds(2));
-			var succeeded = 환불을_준비한다("SUCCEEDED", "COMPLETED", "REFUNDED");
-			환불을_준비한다("UNKNOWN", "NEEDS_REVIEW", "PAID");
+		try (MockPgServer server = new MockPgServer()) {
+			HttpRefundGateway gateway = new HttpRefundGateway(server.주소(), Duration.ofSeconds(2));
+			RefundTarget succeeded = 환불을_준비한다("SUCCEEDED", "COMPLETED", "REFUNDED");
+			RefundTarget unknown = 환불을_준비한다("UNKNOWN", "NEEDS_REVIEW", "PAID");
 
 			대사를_실행한다(gateway, START);
+			대사를_실행한다(gateway, START.plusSeconds(60));
 
-			assertEquals(2, server.조회_횟수());
+			assertEquals(4, server.조회_횟수());
 			assertEquals(0, server.환불_요청_횟수());
 			assertEquals(succeeded.refundId(), jdbc.queryForObject("""
 					SELECT refund_id FROM refund_reconciliation_issue WHERE mismatch_type = 'MISSING_PG_RECORD'
+					  AND TIMESTAMPDIFF(SECOND, first_detected_at, last_detected_at) = 60
 					""", Long.class));
+			assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM refund_reconciliation_issue", Integer.class));
+			assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM refund_attempt", Integer.class));
+			assertEquals(1, jdbc.queryForObject("""
+					SELECT COUNT(*) FROM refund r JOIN payment p ON p.id = r.payment_id
+					JOIN refund_job j ON j.refund_id = r.id
+					WHERE r.id = ? AND r.status = 'SUCCEEDED' AND p.status = 'REFUNDED' AND j.status = 'COMPLETED'
+					""", Integer.class, succeeded.refundId()));
+			assertEquals(1, jdbc.queryForObject("""
+					SELECT COUNT(*) FROM refund r JOIN payment p ON p.id = r.payment_id
+					JOIN refund_job j ON j.refund_id = r.id
+					WHERE r.id = ? AND r.status = 'UNKNOWN' AND p.status = 'PAID' AND j.status = 'NEEDS_REVIEW'
+					""", Integer.class, unknown.refundId()));
 		}
 	}
 
 	@Test
 	void 작업_완료_갱신이_거부되면_환불과_결제와_대사_이력이_함께_롤백된다() throws Exception {
-		try (var server = new MockPgServer()) {
-			var gateway = new HttpRefundGateway(server.주소(), Duration.ofSeconds(2));
-			var target = 환불을_준비한다("UNKNOWN", "NEEDS_REVIEW", "PAID");
+		try (MockPgServer server = new MockPgServer()) {
+			HttpRefundGateway gateway = new HttpRefundGateway(server.주소(), Duration.ofSeconds(2));
+			RefundTarget target = 환불을_준비한다("UNKNOWN", "NEEDS_REVIEW", "PAID");
 			gateway.refund(target.paymentId(), 15000, target.key());
 			jdbc.execute("ALTER TABLE refund_job ADD CONSTRAINT ck_test_reject_reconciliation CHECK (status <> 'COMPLETED')");
 			try {
 				long jobId = jdbc.queryForObject(
 						"SELECT id FROM refund_job WHERE refund_id = ?", Long.class, target.refundId());
-				var record = gateway.queryLedger(target.key());
+				LedgerResult record = gateway.queryLedger(target.key());
 				assertThrows(DataIntegrityViolationException.class,
 						() -> transactions.apply(jobId, record, START));
 				assertEquals("UNKNOWN", jdbc.queryForObject(
@@ -191,12 +234,12 @@ class RefundReconciliationIntegrationTests {
 
 	@Test
 	void Worker를_끄고_대사만_켜도_스케줄러가_복구한다() throws Exception {
-		try (var server = new MockPgServer()) {
-			var gateway = new HttpRefundGateway(server.주소(), Duration.ofSeconds(2));
-			var target = 환불을_준비한다("UNKNOWN", "NEEDS_REVIEW", "PAID");
+		try (MockPgServer server = new MockPgServer()) {
+			HttpRefundGateway gateway = new HttpRefundGateway(server.주소(), Duration.ofSeconds(2));
+			RefundTarget target = 환불을_준비한다("UNKNOWN", "NEEDS_REVIEW", "PAID");
 			gateway.refund(target.paymentId(), 15000, target.key());
 
-			try (var app = new SpringApplicationBuilder(ReturnloopApplication.class)
+			try (ConfigurableApplicationContext app = new SpringApplicationBuilder(ReturnloopApplication.class)
 					.web(WebApplicationType.NONE)
 					.run("--spring.datasource.url=" + mysql.getJdbcUrl(),
 							"--spring.datasource.username=" + mysql.getUsername(),
@@ -216,6 +259,30 @@ class RefundReconciliationIntegrationTests {
 				assertEquals("SUCCEEDED", status);
 				assertEquals(1, server.조회_횟수());
 				assertEquals(1, server.환불_요청_횟수());
+				assertEquals(1, jdbc.queryForObject("""
+						SELECT COUNT(*) FROM refund r
+						JOIN payment p ON p.id = r.payment_id
+						JOIN refund_job j ON j.refund_id = r.id
+						WHERE r.id = ?
+						  AND r.status = 'SUCCEEDED'
+						  AND p.status = 'REFUNDED'
+						  AND j.status = 'COMPLETED'
+						  AND j.query_count = 3
+						""", Integer.class, target.refundId()));
+				assertEquals(1, jdbc.queryForObject("""
+						SELECT COUNT(*) FROM refund_attempt
+						WHERE refund_id = ?
+						  AND operation = 'RECONCILE'
+						  AND outcome = 'SUCCEEDED'
+						""", Integer.class, target.refundId()));
+
+				assertEquals(1, jdbc.queryForObject(
+						"SELECT COUNT(*) FROM refund_attempt",
+						Integer.class));
+
+				assertEquals(0, jdbc.queryForObject(
+						"SELECT COUNT(*) FROM refund_reconciliation_issue",
+						Integer.class));
 			}
 		}
 	}

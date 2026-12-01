@@ -10,6 +10,7 @@ import returnloop.refund.domain.RefundStatus;
 import java.util.UUID;
 
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceUnitUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -89,7 +90,7 @@ class PaymentRefundRepositoryTests {
 		entityManager.clear();
 
 		Refund loaded = refundRepository.findById(refundId).orElseThrow();
-		var persistenceUnitUtil = entityManager.getEntityManagerFactory().getPersistenceUnitUtil();
+		PersistenceUnitUtil persistenceUnitUtil = entityManager.getEntityManagerFactory().getPersistenceUnitUtil();
 		assertFalse(persistenceUnitUtil.isLoaded(loaded, "payment"));
 		assertEquals(15000L, loaded.getPayment().getAmount());
 		assertTrue(persistenceUnitUtil.isLoaded(loaded, "payment"));
