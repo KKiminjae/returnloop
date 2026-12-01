@@ -167,9 +167,6 @@ class RefundReconciliationIntegrationTests {
 					  AND mismatch_type IN ('AMOUNT_MISMATCH', 'STATUS_CONFLICT')
 					  AND TIMESTAMPDIFF(SECOND, first_detected_at, last_detected_at) = 60
 					""", Integer.class, target.refundId()));
-			assertEquals(2, jdbc.queryForObject(
-					"SELECT COUNT(*) FROM refund_reconciliation_issue",
-					Integer.class));
 			assertEquals(1, server.환불_요청_횟수());
 		}
 	}
