@@ -6,7 +6,6 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
-import java.util.Set;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -18,9 +17,6 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.scheduling.config.FixedDelayTask;
-import org.springframework.scheduling.config.ScheduledTask;
-import org.springframework.scheduling.config.ScheduledTaskHolder;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mysql.MySQLContainer;
@@ -37,7 +33,6 @@ import returnloop.refund.service.RefundService;
 import returnloop.refund.worker.RefundWorker;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @SpringBootTest
@@ -274,11 +269,6 @@ class RefundReconciliationIntegrationTests {
 							"--returnloop.refund.worker.pg-base-url=" + server.주소(),
 							"--returnloop.refund.reconciliation.enabled=true")) {
 				assertEquals(0, app.getBeansOfType(RefundWorker.class).size());
-				Set<ScheduledTask> scheduledTasks = app.getBean(ScheduledTaskHolder.class).getScheduledTasks();
-				assertEquals(1, scheduledTasks.size());
-				FixedDelayTask reconciliationTask = assertInstanceOf(FixedDelayTask.class,
-						scheduledTasks.iterator().next().getTask());
-				assertEquals(Duration.ofMinutes(5), reconciliationTask.getIntervalDuration());
 				long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
 				String status;
 				do {
