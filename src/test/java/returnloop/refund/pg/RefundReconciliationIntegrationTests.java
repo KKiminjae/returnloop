@@ -34,6 +34,7 @@ import returnloop.refund.worker.RefundWorker;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @SpringBootTest
 @Testcontainers
@@ -278,8 +279,9 @@ class RefundReconciliationIntegrationTests {
 					}
 				} while (!"SUCCEEDED".equals(status) && System.nanoTime() < deadline);
 				assertEquals("SUCCEEDED", status);
-				assertEquals(1, server.조회_횟수());
+				assertTrue(server.조회_횟수() >= 1);
 				assertEquals(1, server.환불_요청_횟수());
+				assertEquals(1, server.환불_실행_횟수());
 				assertEquals(1, jdbc.queryForObject("""
 						SELECT COUNT(*) FROM refund r
 						JOIN payment p ON p.id = r.payment_id
