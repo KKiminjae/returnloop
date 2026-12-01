@@ -7,7 +7,9 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import returnloop.payment.domain.Payment;
@@ -18,6 +20,7 @@ import returnloop.refund.dto.RefundResult;
 import returnloop.refund.pg.RefundGateway;
 import returnloop.refund.pg.RefundGateway.QueryResult;
 import returnloop.refund.service.RefundService;
+import returnloop.refund.worker.RefundWorkerTransactionService.RefundRequest;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -108,13 +111,13 @@ class RefundWorkerIntegrationTests {
 		JobTarget target = 작업_준비();
 		PG_성공_응답_준비(target);
 		CyclicBarrier start = new CyclicBarrier(2);
-		try (var executor = Executors.newFixedThreadPool(2)) {
-			var first = executor.submit(() -> {
+		try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+			Future<Object> first = executor.submit(() -> {
 				start.await(5, TimeUnit.SECONDS);
 				worker.process(target.jobId());
 				return null;
 			});
-			var second = executor.submit(() -> {
+			Future<Object> second = executor.submit(() -> {
 				start.await(5, TimeUnit.SECONDS);
 				worker.process(target.jobId());
 				return null;
@@ -135,9 +138,9 @@ class RefundWorkerIntegrationTests {
 		PG_환불_타임아웃_준비(target);
 		worker.process(target.jobId());
 		Duration lease = Duration.ofSeconds(6);
-		var previous = transactions.claimRequest(target.jobId(), clock, lease).orElseThrow();
+		RefundRequest previous = transactions.claimRequest(target.jobId(), clock, lease).orElseThrow();
 		when(clock.instant()).thenReturn(INITIAL_TIME.plus(lease));
-		var current = transactions.claimRequest(target.jobId(), clock, lease).orElseThrow();
+		RefundRequest current = transactions.claimRequest(target.jobId(), clock, lease).orElseThrow();
 
 		assertEquals(Operation.QUERY_PG, previous.operation());
 		assertEquals(previous.operation(), current.operation());
