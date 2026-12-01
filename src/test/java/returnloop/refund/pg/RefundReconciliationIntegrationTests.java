@@ -3,7 +3,10 @@ package returnloop.refund.pg;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Set;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -15,6 +18,9 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.config.FixedDelayTask;
+import org.springframework.scheduling.config.ScheduledTask;
+import org.springframework.scheduling.config.ScheduledTaskHolder;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mysql.MySQLContainer;
@@ -23,6 +29,7 @@ import returnloop.payment.domain.Payment;
 import returnloop.payment.domain.PaymentRepository;
 import returnloop.refund.domain.RefundJobRepository;
 import returnloop.refund.dto.RefundResult;
+import returnloop.refund.pg.RefundGateway.QueryResult;
 import returnloop.refund.pg.RefundLedger.LedgerResult;
 import returnloop.refund.reconciliation.RefundReconciliationService;
 import returnloop.refund.reconciliation.RefundReconciliationTransactionService;
@@ -30,6 +37,7 @@ import returnloop.refund.service.RefundService;
 import returnloop.refund.worker.RefundWorker;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @SpringBootTest
@@ -146,8 +154,9 @@ class RefundReconciliationIntegrationTests {
 			RefundTarget target = 환불을_준비한다("FAILED", "COMPLETED", "PAID");
 			gateway.refund(target.paymentId(), 10000, target.key());
 
+			Instant repeatedAt = START.plusSeconds(60);
 			대사를_실행한다(gateway, START);
-			대사를_실행한다(gateway, START.plusSeconds(60));
+			대사를_실행한다(gateway, repeatedAt);
 
 			assertEquals(2, server.조회_횟수());
 			assertEquals("FAILED", jdbc.queryForObject(
@@ -165,8 +174,15 @@ class RefundReconciliationIntegrationTests {
 					SELECT COUNT(*) FROM refund_reconciliation_issue WHERE refund_id = ?
 					  AND internal_amount = 15000 AND pg_amount = 10000
 					  AND mismatch_type IN ('AMOUNT_MISMATCH', 'STATUS_CONFLICT')
-					  AND TIMESTAMPDIFF(SECOND, first_detected_at, last_detected_at) = 60
 					""", Integer.class, target.refundId()));
+			LocalDateTime firstDetectedAt = LocalDateTime.ofInstant(START, ZoneOffset.UTC);
+			LocalDateTime lastDetectedAt = LocalDateTime.ofInstant(repeatedAt, ZoneOffset.UTC);
+			assertEquals(List.of(firstDetectedAt, firstDetectedAt), jdbc.queryForList("""
+					SELECT first_detected_at FROM refund_reconciliation_issue WHERE refund_id = ?
+					""", LocalDateTime.class, target.refundId()));
+			assertEquals(List.of(lastDetectedAt, lastDetectedAt), jdbc.queryForList("""
+					SELECT last_detected_at FROM refund_reconciliation_issue WHERE refund_id = ?
+					""", LocalDateTime.class, target.refundId()));
 			assertEquals(1, server.환불_요청_횟수());
 		}
 	}
@@ -177,11 +193,12 @@ class RefundReconciliationIntegrationTests {
 			HttpRefundGateway gateway = new HttpRefundGateway(server.주소(), Duration.ofSeconds(2));
 			RefundTarget succeeded = 환불을_준비한다("SUCCEEDED", "COMPLETED", "REFUNDED");
 			RefundTarget unknown = 환불을_준비한다("UNKNOWN", "NEEDS_REVIEW", "PAID");
+			RefundTarget failed = 환불을_준비한다("FAILED", "COMPLETED", "PAID");
 
 			대사를_실행한다(gateway, START);
 			대사를_실행한다(gateway, START.plusSeconds(60));
 
-			assertEquals(4, server.조회_횟수());
+			assertEquals(6, server.조회_횟수());
 			assertEquals(0, server.환불_요청_횟수());
 			assertEquals(succeeded.refundId(), jdbc.queryForObject("""
 					SELECT refund_id FROM refund_reconciliation_issue WHERE mismatch_type = 'MISSING_PG_RECORD'
@@ -193,12 +210,20 @@ class RefundReconciliationIntegrationTests {
 					SELECT COUNT(*) FROM refund r JOIN payment p ON p.id = r.payment_id
 					JOIN refund_job j ON j.refund_id = r.id
 					WHERE r.id = ? AND r.status = 'SUCCEEDED' AND p.status = 'REFUNDED' AND j.status = 'COMPLETED'
+					  AND j.query_count = 3
 					""", Integer.class, succeeded.refundId()));
 			assertEquals(1, jdbc.queryForObject("""
 					SELECT COUNT(*) FROM refund r JOIN payment p ON p.id = r.payment_id
 					JOIN refund_job j ON j.refund_id = r.id
 					WHERE r.id = ? AND r.status = 'UNKNOWN' AND p.status = 'PAID' AND j.status = 'NEEDS_REVIEW'
+					  AND j.query_count = 3
 					""", Integer.class, unknown.refundId()));
+			assertEquals(1, jdbc.queryForObject("""
+					SELECT COUNT(*) FROM refund r JOIN payment p ON p.id = r.payment_id
+					JOIN refund_job j ON j.refund_id = r.id
+					WHERE r.id = ? AND r.status = 'FAILED' AND p.status = 'PAID' AND j.status = 'COMPLETED'
+					  AND j.query_count = 3
+					""", Integer.class, failed.refundId()));
 		}
 	}
 
@@ -213,6 +238,7 @@ class RefundReconciliationIntegrationTests {
 				long jobId = jdbc.queryForObject(
 						"SELECT id FROM refund_job WHERE refund_id = ?", Long.class, target.refundId());
 				LedgerResult record = gateway.queryLedger(target.key());
+				assertEquals(QueryResult.SUCCEEDED, record.status());
 				assertThrows(DataIntegrityViolationException.class,
 						() -> transactions.apply(jobId, record, START));
 				assertEquals("UNKNOWN", jdbc.queryForObject(
@@ -221,8 +247,11 @@ class RefundReconciliationIntegrationTests {
 						"SELECT status FROM payment WHERE id = ?", String.class, target.paymentId()));
 				assertEquals("NEEDS_REVIEW", jdbc.queryForObject(
 						"SELECT status FROM refund_job WHERE id = ?", String.class, jobId));
+				assertEquals(3, jdbc.queryForObject(
+						"SELECT query_count FROM refund_job WHERE id = ?", Integer.class, jobId));
 				assertEquals(0, jdbc.queryForObject(
 						"SELECT COUNT(*) FROM refund_attempt WHERE refund_id = ?", Integer.class, target.refundId()));
+				assertEquals(QueryResult.SUCCEEDED, gateway.queryLedger(target.key()).status());
 			} finally {
 				jdbc.execute("ALTER TABLE refund_job DROP CHECK ck_test_reject_reconciliation");
 			}
@@ -245,6 +274,11 @@ class RefundReconciliationIntegrationTests {
 							"--returnloop.refund.worker.pg-base-url=" + server.주소(),
 							"--returnloop.refund.reconciliation.enabled=true")) {
 				assertEquals(0, app.getBeansOfType(RefundWorker.class).size());
+				Set<ScheduledTask> scheduledTasks = app.getBean(ScheduledTaskHolder.class).getScheduledTasks();
+				assertEquals(1, scheduledTasks.size());
+				FixedDelayTask reconciliationTask = assertInstanceOf(FixedDelayTask.class,
+						scheduledTasks.iterator().next().getTask());
+				assertEquals(Duration.ofMinutes(5), reconciliationTask.getIntervalDuration());
 				long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
 				String status;
 				do {
